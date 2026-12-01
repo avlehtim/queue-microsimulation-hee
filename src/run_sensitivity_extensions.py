@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """
-Sensitivity Extensions: Weibull SHC Shape, Archetype 2 Non-Proportionality, and Second-Order PSA
-1. Non-exponential SHC waiting-time shape check (Weibull k=0.7 [triage] & k=1.5 [clearance] vs k=1.0)
-2. Archetype 2 non-proportionality sensitivity (no S2 utility add-on; €2,000 initiation cost)
-3. Second-order Probabilistic Sensitivity Analysis (PSA, N_PSA = 200 outer draws x N_I = 5,000 inner pairs)
+Sensitivity Extensions: Weibull SHC Shape, Archetype 2 Non-Proportionality, 60-Year Horizon,
+Cross-Profile Paired MCSEs, and Second-Order Probabilistic Sensitivity Analysis
 """
 import math
 import time
@@ -14,7 +12,6 @@ import pandas as pd
 from run_simulation import (
     DATA_PATH,
     RESULTS_DIR,
-    ANNUAL_DISCOUNT,
     DAILY_DISCOUNT,
     P_HD_DAY,
     P_HS1_DAY,
@@ -31,12 +28,10 @@ from run_simulation import (
     U_S2,
     U_TRT,
     U_S2_TRT,
-    PHC_EFF_PROB,
-    SHC_EFF_PROB,
     _next_u64,
     _rand01,
-    _draw_phc_wait,
     load_thl_profiles,
+    simulate_cohort_numba,
     summarize_pair,
 )
 
@@ -73,6 +68,8 @@ def simulate_general_numba(
 
     costs = np.empty(n_i, dtype=np.float64)
     qalys = np.empty(n_i, dtype=np.float64)
+    shc_cnt = np.zeros(n_i, dtype=np.int32)
+    shc_sum_w = np.zeros(n_i, dtype=np.int64)
 
     for i in nb.prange(n_i):
         rng = np.uint64(base_seed + i * 104729 + 1)
@@ -85,6 +82,8 @@ def simulate_general_numba(
         phc_success = False
         shc_success = False
         initiated = False
+        s_cnt = 0
+        s_sum = 0
 
         ind_cost = C_H * v_dw[0]
         ind_qaly = U_H * v_dw[0]
@@ -135,7 +134,6 @@ def simulate_general_numba(
                 nst = 3
 
             if nst == 1 and (state == 0 or state == 2):
-                # Draw PHC wait
                 if u_w1 <= p0:
                     w_p = 0
                 elif u_w1 <= p7:
@@ -155,6 +153,8 @@ def simulate_general_numba(
                     t_c = shc_scale * ((-math.log(u_w1)) ** (1.0 / shc_k))
                     w_s = int(math.ceil(t_c))
                     shc_wt = w_s if w_s >= 1 else 1
+                s_cnt += 1
+                s_sum += shc_wt
                 shc_success = (u_eff <= p_eff)
 
             state = nst
@@ -191,17 +191,31 @@ def simulate_general_numba(
 
         costs[i] = ind_cost
         qalys[i] = ind_qaly
+        shc_cnt[i] = s_cnt
+        shc_sum_w[i] = s_sum
 
-    return costs, qalys
+    return costs, qalys, shc_cnt, shc_sum_w
+
+
+def paired_ratio_se(x, y):
+    n = len(x)
+    mx = float(np.mean(x))
+    my = float(np.mean(y))
+    vx = float(np.var(x, ddof=1))
+    vy = float(np.var(y, ddof=1))
+    cxy = float(np.cov(x, y, ddof=1)[0, 1])
+    var_r = (vx / (my * my) - 2.0 * mx * cxy / (my ** 3) + (mx * mx) * vy / (my ** 4)) / n
+    return math.sqrt(max(0.0, var_r))
 
 
 def main():
     t0 = time.time()
-    N_T = 30 * 365
+    N_T_30Y = 30 * 365
+    N_T_60Y = 60 * 365
     SEED = 202601
     _, profiles = load_thl_profiles(DATA_PATH)
 
-    # 1. Weibull SHC shape sensitivity (N_I = 100,000, Medium & High, Arch 1-3)
+    # 1. Weibull SHC shape sensitivity recording simulated ceiling-discretized mean waits
     shape_rows = []
     for pname in ["Medium", "High"]:
         p = profiles[pname]
@@ -214,14 +228,15 @@ def main():
             for aid in [1, 2, 3]:
                 u_s2_t = U_S2_TRT if aid == 2 else U_S2
                 r_no = simulate_general_numba(
-                    100_000, N_T, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], k_val,
+                    100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], k_val,
                     False, aid, SEED, C_TRT, U_TRT, u_s2_t, 0.50, 0.0
                 )
                 r_tr = simulate_general_numba(
-                    100_000, N_T, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], k_val,
+                    100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], k_val,
                     True, aid, SEED, C_TRT, U_TRT, u_s2_t, 0.50, 0.0
                 )
-                s = summarize_pair(r_no, r_tr)
+                sim_w = float(np.sum(r_no[3])) / float(np.sum(r_no[2]))
+                s = summarize_pair(r_no[:2], r_tr[:2])
                 s.update({
                     "Profile": pname,
                     "Archetype_ID": aid,
@@ -229,41 +244,100 @@ def main():
                     "weibull_k": k_val,
                     "theoretical_cv": cv,
                     "theoretical_mean_wait_d": round(mean_theory, 1),
+                    "sim_mean_wait_d": round(sim_w, 1),
                 })
                 shape_rows.append(s)
-    df_shape = pd.DataFrame(shape_rows)
-    df_shape.to_csv(RESULTS_DIR / "sensitivity_shc_shape.csv", index=False)
-    print("SHC shape check finished in", round(time.time() - t0, 1), "s", flush=True)
+    pd.DataFrame(shape_rows).to_csv(RESULTS_DIR / "sensitivity_shc_shape.csv", index=False)
 
     # 2. Archetype 2 Non-Proportionality Sensitivity (N_I = 100,000)
-    t1 = time.time()
     np_rows = []
     for pname in ["No-waiting", "Low", "Medium", "High"]:
         p = profiles[pname]
         for scen_lbl, u_s2_t, fee in [
             ("Proportional (+0.20 in S2, no fee)", U_S2_TRT, 0.0),
             ("No S2 utility gain (uS2,Trt=0.50)", U_S2, 0.0),
-            ("Upfront €2,000 initiation fee", U_S2_TRT, 2000.0),
+            ("Upfront EUR 2,000 initiation fee", U_S2_TRT, 2000.0),
         ]:
             r_no = simulate_general_numba(
-                100_000, N_T, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], 1.0,
+                100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], 1.0,
                 False, 2, SEED, C_TRT, U_TRT, u_s2_t, 0.50, fee
             )
             r_tr = simulate_general_numba(
-                100_000, N_T, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], 1.0,
+                100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], 1.0,
                 True, 2, SEED, C_TRT, U_TRT, u_s2_t, 0.50, fee
             )
-            s = summarize_pair(r_no, r_tr)
+            s = summarize_pair(r_no[:2], r_tr[:2])
             s.update({"Profile": pname, "Scenario": scen_lbl})
             np_rows.append(s)
-    df_np = pd.DataFrame(np_rows)
-    df_np.to_csv(RESULTS_DIR / "sensitivity_arch2_nonprop.csv", index=False)
-    print("Arch 2 non-prop check finished in", round(time.time() - t1, 1), "s", flush=True)
+    pd.DataFrame(np_rows).to_csv(RESULTS_DIR / "sensitivity_arch2_nonprop.csv", index=False)
 
-    # 3. Second-order PSA (N_PSA = 200 outer draws x N_I = 5,000 inner pairs; High vs No-waiting, Arch 1-3)
-    t2 = time.time()
+    # 3. 60-year horizon (age 25 to 85) across all 4 profiles x 3 archetypes (N_I = 100,000)
+    h60_rows = []
+    for pname in ["No-waiting", "Low", "Medium", "High"]:
+        p = profiles[pname]
+        for aid in [1, 2, 3]:
+            r_no = simulate_cohort_numba(
+                100_000, N_T_60Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"],
+                False, aid, N_T_60Y, SEED, False
+            )
+            r_tr = simulate_cohort_numba(
+                100_000, N_T_60Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"],
+                True, aid, N_T_60Y, SEED, False
+            )
+            s = summarize_pair(r_no, r_tr)
+            s.update({"Horizon": "60y (Age 25-85)", "Profile": pname, "Archetype_ID": aid})
+            h60_rows.append(s)
+    pd.DataFrame(h60_rows).to_csv(RESULTS_DIR / "sensitivity_horizon_60y.csv", index=False)
+
+    # 4. CRN-paired cross-profile MCSE for (Profile - No-waiting) at N_I = 100,000
+    cp_rows = []
+    p_nw = profiles["No-waiting"]
+    base_nw = {}
+    for aid in [1, 2, 3]:
+        rn = simulate_cohort_numba(100_000, N_T_30Y, p_nw["p0"], p_nw["p7"], p_nw["p14"], p_nw["p90"], 0.0, False, aid, N_T_30Y, SEED, False)
+        rt = simulate_cohort_numba(100_000, N_T_30Y, p_nw["p0"], p_nw["p7"], p_nw["p14"], p_nw["p90"], 0.0, True, aid, N_T_30Y, SEED, False)
+        base_nw[aid] = (rt[0] - rn[0], rt[1] - rn[1])
+
+    for pname in ["Low", "Medium", "High"]:
+        p = profiles[pname]
+        for aid in [1, 2, 3]:
+            rn = simulate_cohort_numba(100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], False, aid, N_T_30Y, SEED, False)
+            rt = simulate_cohort_numba(100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], True, aid, N_T_30Y, SEED, False)
+            dc_p = rt[0] - rn[0]
+            dq_p = rt[1] - rn[1]
+            dc_0, dq_0 = base_nw[aid]
+
+            diff_dc = dc_p - dc_0
+            diff_dq = dq_p - dq_0
+            diff_inmb = (100000.0 * dq_p - dc_p) - (100000.0 * dq_0 - dc_0)
+
+            icer_p = float(np.mean(dc_p) / np.mean(dq_p))
+            icer_0 = float(np.mean(dc_0) / np.mean(dq_0))
+            delta_icer = icer_p - icer_0
+
+            z_p = (dc_p - icer_p * dq_p) / float(np.mean(dq_p))
+            z_0 = (dc_0 - icer_0 * dq_0) / float(np.mean(dq_0))
+            se_delta_icer = float(np.std(z_p - z_0, ddof=1) / math.sqrt(len(z_p)))
+            se_unpaired_icer = math.sqrt(paired_ratio_se(dc_p, dq_p) ** 2 + paired_ratio_se(dc_0, dq_0) ** 2)
+
+            cp_rows.append({
+                "Archetype_ID": aid,
+                "Profile": pname,
+                "delta_inc_cost": round(float(np.mean(diff_dc)), 2),
+                "paired_se_delta_inc_cost": round(float(np.std(diff_dc, ddof=1) / math.sqrt(len(diff_dc))), 2),
+                "delta_inc_qaly": round(float(np.mean(diff_dq)), 5),
+                "paired_se_delta_inc_qaly": round(float(np.std(diff_dq, ddof=1) / math.sqrt(len(diff_dq))), 5),
+                "delta_icer": round(delta_icer, 1),
+                "paired_se_delta_icer": round(se_delta_icer, 1),
+                "unpaired_se_delta_icer": round(se_unpaired_icer, 1),
+                "delta_inmb_100k": round(float(np.mean(diff_inmb)), 2),
+                "paired_se_delta_inmb_100k": round(float(np.std(diff_inmb, ddof=1) / math.sqrt(len(diff_inmb))), 2),
+            })
+    pd.DataFrame(cp_rows).to_csv(RESULTS_DIR / "cross_profile_mcse.csv", index=False)
+
+    # 5. Second-order PSA (N_PSA = 500 outer draws x N_I = 5,000 inner pairs)
     rng_psa = np.random.default_rng(202612)
-    N_PSA = 200
+    N_PSA = 500
     N_I_INNER = 5_000
     psa_records = []
 
@@ -274,9 +348,7 @@ def main():
         return a, b
 
     a_eff, b_eff = beta_params(0.50, 0.08)
-    # Scale du in (0, 0.25) via Beta on du/0.25 (mean 0.80, sd 0.12)
     a_du, b_du = beta_params(0.80, 0.12)
-    # Gamma shape/scale for c_trt (mean 12000, sd 1800)
     k_cost = (12000.0 / 1800.0) ** 2
     th_cost = (1800.0 ** 2) / 12000.0
 
@@ -288,22 +360,26 @@ def main():
 
         c_trt_d = c_trt_yr / 365.0
         u_s1_t_d = (0.75 + du_trt) / 365.0
+        u_s2_t_d = (0.50 + du_trt) / 365.0
 
         for pname in ["No-waiting", "High"]:
             p = profiles[pname]
             shc_val = 0.0 if pname == "No-waiting" else shc_high_m
+            r_no = simulate_general_numba(
+                N_I_INNER, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], shc_val, 1.0,
+                False, 1, SEED + m * 17, c_trt_d, u_s1_t_d, u_s2_t_d, p_eff_m, 0.0
+            )
+            mc_no = float(np.mean(r_no[0]))
+            mq_no = float(np.mean(r_no[1]))
+
             for aid in [1, 2, 3]:
-                u_s2_t_d = ((0.50 + du_trt) / 365.0) if aid == 2 else U_S2
-                r_no = simulate_general_numba(
-                    N_I_INNER, N_T, p["p0"], p["p7"], p["p14"], p["p90"], shc_val, 1.0,
-                    False, aid, SEED + m * 17, c_trt_d, u_s1_t_d, u_s2_t_d, p_eff_m, 0.0
-                )
+                u_s2_arg = u_s2_t_d if aid == 2 else U_S2
                 r_tr = simulate_general_numba(
-                    N_I_INNER, N_T, p["p0"], p["p7"], p["p14"], p["p90"], shc_val, 1.0,
-                    True, aid, SEED + m * 17, c_trt_d, u_s1_t_d, u_s2_t_d, p_eff_m, 0.0
+                    N_I_INNER, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], shc_val, 1.0,
+                    True, aid, SEED + m * 17, c_trt_d, u_s1_t_d, u_s2_arg, p_eff_m, 0.0
                 )
-                dc = float(np.mean(r_tr[0]) - np.mean(r_no[0]))
-                dq = float(np.mean(r_tr[1]) - np.mean(r_no[1]))
+                dc = float(np.mean(r_tr[0])) - mc_no
+                dq = float(np.mean(r_tr[1])) - mq_no
                 psa_records.append({
                     "draw": m,
                     "Profile": pname,
@@ -316,29 +392,28 @@ def main():
 
     df_psa_raw = pd.DataFrame(psa_records)
     summary_psa = []
-    for pname in ["No-waiting", "High"]:
-        for aid in [1, 2, 3]:
-            sub = df_psa_raw[(df_psa_raw["Profile"] == pname) & (df_psa_raw["Archetype_ID"] == aid)]
+    for aid in [1, 2, 3]:
+        s_nw = df_psa_raw[(df_psa_raw["Profile"] == "No-waiting") & (df_psa_raw["Archetype_ID"] == aid)].sort_values("draw")
+        s_hi = df_psa_raw[(df_psa_raw["Profile"] == "High") & (df_psa_raw["Archetype_ID"] == aid)].sort_values("draw")
+        ce_diff_pct = float(((s_hi["inmb_100k"].values > 0).astype(int) - (s_nw["inmb_100k"].values > 0).astype(int)).mean()) * 100.0
+        for pname, sub in [("No-waiting", s_nw), ("High", s_hi)]:
             summary_psa.append({
                 "Profile": pname,
                 "Archetype_ID": aid,
-                "mean_icer": round(float(sub["inc_cost"].mean() / sub["inc_qaly"].mean()), 0),
+                "n_psa": N_PSA,
+                "ratio_of_means_icer": round(float(sub["inc_cost"].mean() / sub["inc_qaly"].mean()), 0),
+                "mean_of_ratios_icer": round(float(sub["icer"].mean()), 0),
+                "median_icer": round(float(sub["icer"].median()), 0),
                 "icer_q025": round(float(sub["icer"].quantile(0.025)), 0),
                 "icer_q975": round(float(sub["icer"].quantile(0.975)), 0),
                 "mean_inmb_100k": round(float(sub["inmb_100k"].mean()), 0),
                 "inmb_q025": round(float(sub["inmb_100k"].quantile(0.025)), 0),
                 "inmb_q975": round(float(sub["inmb_100k"].quantile(0.975)), 0),
                 "prob_ce_100k_pct": round(float((sub["inmb_100k"] > 0).mean()) * 100.0, 1),
+                "paired_ce_shift_vs_nw_pp": 0.0 if pname == "No-waiting" else round(ce_diff_pct, 1),
             })
-    df_psa = pd.DataFrame(summary_psa)
-    df_psa.to_csv(RESULTS_DIR / "sensitivity_psa.csv", index=False)
-    print("PSA finished in", round(time.time() - t2, 1), "s (total", round(time.time() - t0, 1), "s)", flush=True)
-    print("=== SHC Shape Sensitivity ===")
-    print(df_shape[["Profile", "Archetype_ID", "SHC_Shape", "theoretical_mean_wait_d", "icer", "inmb_100k"]].to_string(index=False))
-    print("=== Arch 2 Non-Proportionality ===")
-    print(df_np[["Scenario", "Profile", "inc_cost", "inc_qaly", "icer", "inmb_100k"]].to_string(index=False))
-    print("=== Second-Order PSA Summary ===")
-    print(df_psa.to_string(index=False))
+    pd.DataFrame(summary_psa).to_csv(RESULTS_DIR / "sensitivity_psa.csv", index=False)
+    print(f"Extended sensitivity checks finished in {time.time() - t0:.2f} s", flush=True)
 
 
 if __name__ == "__main__":
