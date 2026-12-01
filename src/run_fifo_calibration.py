@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Apples-to-Apples Endogenous FIFO vs. Distributional Delay Benchmark & Referral-Growth Sweep
-- Holds PHC profile fixed at Medium in BOTH Distributional and Endogenous FIFO models across
-  Low, Medium, and High SHC congestion tiers (N_I = 40,000 x 5 replicate seeds = 200,000/tier).
-- Uses calibrated stationary per-capita capacities per 10,000 alive person-days:
-  Low = 0.2702 (rho ~ 0.984), Medium = 0.2681 (rho ~ 0.992), High = 0.2668 (rho ~ 0.995).
-- Runs a 5-point referral-growth sensitivity sweep (+0%, +2%, +5%, +10%, +15% on p_S1S2_day)
-  under both Moderate Buffer (c_SHC = 0.2950, rho_0 = 0.902) and Near-Saturated (c_SHC = 0.2681, rho_0 = 0.992).
+Apples-to-Apples Endogenous FIFO vs. Distributional Delay Benchmark & Unconfounded Referral-Growth Sweep
+- Calibrates living-cohort daily SHC capacity c_SHC via 5-seed bisection at N_I = 40,000 so
+  endogenous FIFO P(wait > 180d) matches Low (5.41%), Medium (17.37%), and High (23.58%) within +-0.2 pp.
+- Holds PHC fixed at Medium in BOTH Distributional and Endogenous FIFO models for apples-to-apples comparisons.
+- Models external referral expansion (+0% to +15%) as non-disease-worsening specialist appointments
+  competing for shared SHC FIFO clinic slots without altering individual progression (p_S1S2_day).
+- Exports calendar-time 5-year block wait trajectories showing transient ramp-up and drift.
 """
 import math
 import time
@@ -17,28 +17,23 @@ import pandas as pd
 from run_simulation import (
     DATA_PATH,
     RESULTS_DIR,
-    P_S1S2_DAY,
     load_thl_profiles,
     simulate_cohort_numba,
     simulate_fifo_cohort_numba,
 )
 
 SEEDS = [202601, 202602, 202603, 202604, 202605]
-CALIBRATED_CAPS = {
-    "No-waiting": 0.0,
-    "Low": 0.00002702,
-    "Medium": 0.00002681,
-    "High": 0.00002668,
-}
 
 
-def run_fifo_parallel(n_i, n_t, p_phc, cap_rate, treatment, archetype, p_s1s2_override=-1.0):
+def run_fifo_parallel(
+    n_i, n_t, p_phc, cap_rate, treatment, archetype, p_s1s2_override=-1.0, extra_referral_frac=0.0
+):
     with ThreadPoolExecutor(max_workers=len(SEEDS)) as ex:
         futs = [
             ex.submit(
                 simulate_fifo_cohort_numba,
                 n_i, n_t, p_phc["p0"], p_phc["p7"], p_phc["p14"], p_phc["p90"],
-                cap_rate, treatment, archetype, s, p_s1s2_override
+                cap_rate, treatment, archetype, s, p_s1s2_override, extra_referral_frac
             )
             for s in SEEDS
         ]
@@ -53,6 +48,25 @@ def run_dist_parallel(n_i, n_t, p_phc, shc_gt180, treatment, archetype, p_s1s2_o
         )
         for s in SEEDS
     ]
+
+
+def calibrate_fifo_5seed(p_phc, target_gt180, lo, hi, n_i=40_000, n_t=30 * 365, n_iter=10):
+    """Bisection across 5 replicate cohorts so FIFO >180d share hits target precisely."""
+    best_cap = 0.5 * (lo + hi)
+    best_err = 999.0
+    for _ in range(n_iter):
+        mid = 0.5 * (lo + hi)
+        reps = run_fifo_parallel(n_i, n_t, p_phc, mid, False, 1)
+        obs = float(np.mean([r[2] for r in reps]))
+        err = abs(obs - target_gt180)
+        if err < best_err:
+            best_err = err
+            best_cap = mid
+        if obs > target_gt180:
+            lo = mid
+        else:
+            hi = mid
+    return best_cap
 
 
 def summarize_replicates(arm_no_list, arm_tr_list):
@@ -101,20 +115,24 @@ def main():
 
     _, profiles = load_thl_profiles(DATA_PATH)
     p_phc_anchor = profiles["Medium"]
+
+    # Exact 5-seed bisection calibration for Low (5.41%), Medium (17.37%), High (23.58%)
+    cal_specs = {
+        "No-waiting": 0.0,
+        "Low": calibrate_fifo_5seed(p_phc_anchor, profiles["Low"]["shc_gt180"], 0.00002695, 0.00002740, N_I_FIFO, N_T_30Y, 10),
+        "Medium": calibrate_fifo_5seed(p_phc_anchor, profiles["Medium"]["shc_gt180"], 0.00002670, 0.00002695, N_I_FIFO, N_T_30Y, 10),
+        "High": calibrate_fifo_5seed(p_phc_anchor, profiles["High"]["shc_gt180"], 0.00002660, 0.00002685, N_I_FIFO, N_T_30Y, 10),
+    }
+
     fifo_rows = []
+    traj_rows = []
 
-    # Apples-to-apples baseline SHC=0 with Medium PHC for reference
-    d_zero_no = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, 0.0, False, 1)
-    d_zero_tr = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, 0.0, True, 1)
-    zero_icer = summarize_replicates([r[:2] for r in d_zero_no], [r[:2] for r in d_zero_tr])["icer"]
-    print(f"Apples-to-apples SHC=0% (Med PHC) Arch 1/3 ICER = {zero_icer:.1f}", flush=True)
-
-    # 1. Apples-to-apples tier comparisons (Low, Medium, High; PHC = Medium in BOTH models)
+    # 1. Apples-to-apples tier comparisons (PHC = Medium in BOTH models)
     for pname in ["No-waiting", "Low", "Medium", "High"]:
         p = profiles[pname]
         p_phc = p if pname == "No-waiting" else p_phc_anchor
-        cap_rate = CALIBRATED_CAPS[pname]
-        cap_10k = round(cap_rate * 10000.0, 4)
+        cap_rate = cal_specs[pname]
+        cap_10k = round(cap_rate * 10000.0, 5)
 
         f_no_reps = run_fifo_parallel(N_I_FIFO, N_T_30Y, p_phc, cap_rate, False, 1)
         f_tr1_reps = run_fifo_parallel(N_I_FIFO, N_T_30Y, p_phc, cap_rate, True, 1)
@@ -125,6 +143,22 @@ def main():
         d_tr3_reps = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc, p["shc_gt180"], True, 3)
 
         arr_no = float(np.mean([r[5] for r in f_no_reps]))
+
+        if pname != "No-waiting":
+            blk_waits = np.mean([r[6] for r in f_no_reps], axis=0)
+            traj_rows.append({
+                "Regime": pname,
+                "cap_per_10k_day": round(cap_10k, 4),
+                "rho_notrt": round(arr_no / (cap_rate * 10000.0), 4),
+                "y1_5_d": round(float(blk_waits[0]), 1),
+                "y6_10_d": round(float(blk_waits[1]), 1),
+                "y11_15_d": round(float(blk_waits[2]), 1),
+                "y16_20_d": round(float(blk_waits[3]), 1),
+                "y21_25_d": round(float(blk_waits[4]), 1),
+                "y26_30_d": round(float(blk_waits[5]), 1),
+                "horizon_mean_incl_censored_d": round(float(np.mean([r[3] for r in f_no_reps])), 1),
+                "gt180_incl_censored_pct": round(float(np.mean([r[2] for r in f_no_reps])) * 100.0, 2),
+            })
 
         for scen_lbl, d_tr, f_tr, aid in [
             ("Archetype 1 (Demand-neutral)", d_tr1_reps, f_tr1_reps, 1),
@@ -158,7 +192,7 @@ def main():
                     "Model": "Endogenous FIFO",
                     "Scenario": scen_lbl,
                     "Profile": pname,
-                    "cap_per_10k_day": cap_10k,
+                    "cap_per_10k_day": round(cap_10k, 4),
                     "arr_notrt_10k_day": round(arr_no, 4),
                     "arr_trt_10k_day": round(arr_tr, 4),
                     "rho_notrt": round(arr_no / (cap_rate * 10000.0), 3),
@@ -170,80 +204,55 @@ def main():
                 })
                 fifo_rows.append(r_f)
 
-        # +15% Referral Surge in Low, Medium, High
-        if pname in ("Low", "Medium", "High"):
-            p_s1s2_up = P_S1S2_DAY * 1.15
-            d_tr_up = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc, p["shc_gt180"], True, 1, p_s1s2_up)
-            r_dup = summarize_replicates([r[:2] for r in d_no_reps], [r[:2] for r in d_tr_up])
-            d_g0, d_w0 = extract_dist_wait(d_no_reps)
-            d_g1, d_w1 = extract_dist_wait(d_tr_up)
-            r_dup.update({
-                "Model": "Distributional Delay",
-                "Scenario": "Demand-increasing (+15% SHC referral)",
-                "Profile": pname,
-                "cap_per_10k_day": 0.0,
-                "arr_notrt_10k_day": round(arr_no, 4),
-                "arr_trt_10k_day": round(arr_no * 1.15, 4),
-                "rho_notrt": 0.0,
-                "rho_trt": 0.0,
-                "sim_shc_gt180_notrt_pct": round(d_g0, 2),
-                "sim_shc_gt180_trt_pct": round(d_g1, 2),
-                "sim_mean_wait_notrt_d": round(d_w0, 1),
-                "sim_mean_wait_trt_d": round(d_w1, 1),
-            })
-            fifo_rows.append(r_dup)
+    pd.DataFrame(fifo_rows).to_csv(RESULTS_DIR / "sensitivity_fifo.csv", index=False)
 
-            f_tr_up = run_fifo_parallel(N_I_FIFO, N_T_30Y, p_phc, cap_rate, True, 1, p_s1s2_up)
-            r_fup = summarize_replicates([r[:2] for r in f_no_reps], [r[:2] for r in f_tr_up])
-            arr_up = float(np.mean([r[5] for r in f_tr_up]))
-            r_fup.update({
-                "Model": "Endogenous FIFO",
-                "Scenario": "Demand-increasing (+15% SHC referral)",
-                "Profile": pname,
-                "cap_per_10k_day": cap_10k,
-                "arr_notrt_10k_day": round(arr_no, 4),
-                "arr_trt_10k_day": round(arr_up, 4),
-                "rho_notrt": round(arr_no / (cap_rate * 10000.0), 3),
-                "rho_trt": round(arr_up / (cap_rate * 10000.0), 3),
-                "sim_shc_gt180_notrt_pct": round(float(np.mean([r[2] for r in f_no_reps])) * 100.0, 2),
-                "sim_shc_gt180_trt_pct": round(float(np.mean([r[2] for r in f_tr_up])) * 100.0, 2),
-                "sim_mean_wait_notrt_d": round(float(np.mean([r[3] for r in f_no_reps])), 1),
-                "sim_mean_wait_trt_d": round(float(np.mean([r[3] for r in f_tr_up])), 1),
-            })
-            fifo_rows.append(r_fup)
-
-    df_fifo = pd.DataFrame(fifo_rows)
-    df_fifo.to_csv(RESULTS_DIR / "sensitivity_fifo.csv", index=False)
-
-    # 2. Referral-growth sensitivity sweep (+0%, +2%, +5%, +10%, +15%)
+    # 2. Unconfounded pure referral-growth sweep (+0%, +2%, +5%, +10%, +15%)
     sweep_rows = []
     regimes = [
-        ("Moderate Buffer (rho0 ~ 0.90)", 0.00002950),
-        ("Near-Saturated (rho0 ~ 0.991)", 0.00002681),
+        ("Moderate Buffer (rho0 ~ 0.90)", 0.00002950, 0.0),
+        ("Near-Saturated (rho0 ~ 0.992)", cal_specs["Medium"], profiles["Medium"]["shc_gt180"]),
     ]
-    for reg_lbl, cap_rate in regimes:
+    for reg_lbl, cap_rate, dist_shc_target in regimes:
         cap_10k = round(cap_rate * 10000.0, 4)
         f_no = run_fifo_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, cap_rate, False, 1)
         arr_no = float(np.mean([r[5] for r in f_no]))
-        base_shc_gt180 = float(np.mean([r[2] for r in f_no]))
-        d_no = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, base_shc_gt180, False, 1)
+
+        if reg_lbl.startswith("Moderate"):
+            blk_w_mod = np.mean([r[6] for r in f_no], axis=0)
+            traj_rows.append({
+                "Regime": "Moderate Buffer (rho0 ~ 0.90)",
+                "cap_per_10k_day": cap_10k,
+                "rho_notrt": round(arr_no / (cap_rate * 10000.0), 4),
+                "y1_5_d": round(float(blk_w_mod[0]), 1),
+                "y6_10_d": round(float(blk_w_mod[1]), 1),
+                "y11_15_d": round(float(blk_w_mod[2]), 1),
+                "y16_20_d": round(float(blk_w_mod[3]), 1),
+                "y21_25_d": round(float(blk_w_mod[4]), 1),
+                "y26_30_d": round(float(blk_w_mod[5]), 1),
+                "horizon_mean_incl_censored_d": round(float(np.mean([r[3] for r in f_no])), 1),
+                "gt180_incl_censored_pct": round(float(np.mean([r[2] for r in f_no])) * 100.0, 2),
+            })
+
+        d_no = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, dist_shc_target, False, 1)
+        d_tr = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, dist_shc_target, True, 1)
+        rd = summarize_replicates([r[:2] for r in d_no], [r[:2] for r in d_tr])
+        dg_tr, dw_tr = extract_dist_wait(d_tr)
 
         for mult_pct in [0, 2, 5, 10, 15]:
-            p_s1s2_m = P_S1S2_DAY * (1.0 + mult_pct / 100.0)
-            d_tr = run_dist_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, base_shc_gt180, True, 1, p_s1s2_m)
-            f_tr = run_fifo_parallel(N_I_FIFO, N_T_30Y, p_phc_anchor, cap_rate, True, 1, p_s1s2_m)
-
-            rd = summarize_replicates([r[:2] for r in d_no], [r[:2] for r in d_tr])
+            f_tr = run_fifo_parallel(
+                N_I_FIFO, N_T_30Y, p_phc_anchor, cap_rate, True, 1,
+                p_s1s2_override=-1.0, extra_referral_frac=mult_pct / 100.0
+            )
             rf = summarize_replicates([r[:2] for r in f_no], [r[:2] for r in f_tr])
             arr_tr_f = float(np.mean([r[5] for r in f_tr]))
-            _, dw_tr = extract_dist_wait(d_tr)
+            pure_diff = rf["icer"] - rd["icer"]
             sweep_rows.append({
                 "Regime": reg_lbl,
                 "cap_per_10k_day": cap_10k,
                 "referral_growth_pct": mult_pct,
-                "rho_notrt": round(arr_no / cap_10k, 3),
-                "rho_trt": round(arr_tr_f / cap_10k, 3),
-                "dist_gt180_pct": round(base_shc_gt180 * 100.0, 2),
+                "rho_notrt": round(arr_no / (cap_rate * 10000.0), 3),
+                "rho_trt": round(arr_tr_f / (cap_rate * 10000.0), 3),
+                "dist_gt180_pct": round(dg_tr, 2),
                 "fifo_gt180_trt_pct": round(float(np.mean([r[2] for r in f_tr])) * 100.0, 2),
                 "dist_mean_wait_d": round(dw_tr, 1),
                 "fifo_mean_wait_trt_d": round(float(np.mean([r[3] for r in f_tr])), 1),
@@ -251,13 +260,14 @@ def main():
                 "dist_rep_se": round(rd["rep_se_icer"], 1),
                 "fifo_icer": round(rf["icer"], 1),
                 "fifo_rep_se": round(rf["rep_se_icer"], 1),
+                "pure_queue_diff_icer": round(pure_diff, 1),
                 "dist_inmb_100k": round(rd["inmb_100k"], 0),
                 "fifo_inmb_100k": round(rf["inmb_100k"], 0),
             })
 
-    df_sw = pd.DataFrame(sweep_rows)
-    df_sw.to_csv(RESULTS_DIR / "sensitivity_fifo_demand_sweep.csv", index=False)
-    print(f"All FIFO apples-to-apples + demand sweep checks finished in {time.time() - t0:.2f} s", flush=True)
+    pd.DataFrame(sweep_rows).to_csv(RESULTS_DIR / "sensitivity_fifo_demand_sweep.csv", index=False)
+    pd.DataFrame(traj_rows).to_csv(RESULTS_DIR / "fifo_wait_trajectory.csv", index=False)
+    print(f"Finished calibrated FIFO + pure demand sweep in {time.time() - t0:.2f} s", flush=True)
 
 
 if __name__ == "__main__":

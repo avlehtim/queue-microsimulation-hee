@@ -208,6 +208,43 @@ def paired_ratio_se(x, y):
     return math.sqrt(max(0.0, var_r))
 
 
+def weibull_stock_gt_h(H: float, beta: float, k_val: float) -> float:
+    """
+    Stationary renewal stock tail probability P_stock(T_elapsed > H) = int_H^inf S(t) dt / E[T]
+    = (1 / Gamma(1/k)) * int_{x0}^inf u^(1/k - 1) exp(-u) du, evaluated via u = x0 + s^2 on [0, 8].
+    """
+    x0 = (H / beta) ** k_val
+    p = 1.0 / k_val
+    M = 2000
+    a, b = 0.0, 8.0
+    h = (b - a) / M
+
+    def f(s):
+        u = x0 + s * s
+        return 2.0 * s * (u ** (p - 1.0)) * math.exp(-u)
+
+    total = f(a) + f(b)
+    for j in range(1, M):
+        s_j = a + j * h
+        total += (4.0 if j % 2 == 1 else 2.0) * f(s_j)
+    return ((h / 3.0) * total) / math.gamma(p)
+
+
+def calibrate_weibull_stock_flow_eq(H: float, k_val: float, target_stock_gt_h: float) -> float:
+    """Invert P_stock(>H; beta, k) = target via bisection, returning equivalent P_flow(>H) = exp(-(H/beta)^k)."""
+    if abs(k_val - 1.0) < 1e-12:
+        return target_stock_gt_h
+    lo, hi = 5.0, 1200.0
+    for _ in range(55):
+        mid = 0.5 * (lo + hi)
+        if weibull_stock_gt_h(H, mid, k_val) > target_stock_gt_h:
+            hi = mid
+        else:
+            lo = mid
+    beta_star = 0.5 * (lo + hi)
+    return math.exp(-((H / beta_star) ** k_val))
+
+
 def main():
     t0 = time.time()
     N_T_30Y = 30 * 365
@@ -215,38 +252,49 @@ def main():
     SEED = 202601
     _, profiles = load_thl_profiles(DATA_PATH)
 
-    # 1. Weibull SHC shape sensitivity recording simulated ceiling-discretized mean waits
+    # 1. Weibull SHC shape sensitivity: BOTH Flow-calibrated and Stationary-Stock-calibrated
     shape_rows = []
     for pname in ["Medium", "High"]:
         p = profiles[pname]
+        target_p = p["shc_gt180"]
         for k_val, shape_lbl, cv in [
             (0.7, "Weibull (k=0.7, heavy-tail)", 1.46),
             (1.0, "Exponential (k=1.0, base)", 1.00),
             (1.5, "Weibull (k=1.5, clearance)", 0.68),
         ]:
-            mean_theory = (180.0 / ((-math.log(p["shc_gt180"])) ** (1.0 / k_val))) * math.gamma(1.0 + 1.0 / k_val)
-            for aid in [1, 2, 3]:
-                u_s2_t = U_S2_TRT if aid == 2 else U_S2
-                r_no = simulate_general_numba(
-                    100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], k_val,
-                    False, aid, SEED, C_TRT, U_TRT, u_s2_t, 0.50, 0.0
-                )
-                r_tr = simulate_general_numba(
-                    100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p["shc_gt180"], k_val,
-                    True, aid, SEED, C_TRT, U_TRT, u_s2_t, 0.50, 0.0
-                )
-                sim_w = float(np.sum(r_no[3])) / float(np.sum(r_no[2]))
-                s = summarize_pair(r_no[:2], r_tr[:2])
-                s.update({
-                    "Profile": pname,
-                    "Archetype_ID": aid,
-                    "SHC_Shape": shape_lbl,
-                    "weibull_k": k_val,
-                    "theoretical_cv": cv,
-                    "theoretical_mean_wait_d": round(mean_theory, 1),
-                    "sim_mean_wait_d": round(sim_w, 1),
-                })
-                shape_rows.append(s)
+            cal_modes = [("Flow tail P_flow(>180)", target_p)]
+            if abs(k_val - 1.0) > 1e-12:
+                cal_modes.append(("Stock tail P_stock(>180)", calibrate_weibull_stock_flow_eq(180.0, k_val, target_p)))
+            for cal_lbl, p_flow_arg in cal_modes:
+                beta_val = 180.0 / ((-math.log(p_flow_arg)) ** (1.0 / k_val))
+                mean_theory = beta_val * math.gamma(1.0 + 1.0 / k_val)
+                p_stock_val = weibull_stock_gt_h(180.0, beta_val, k_val)
+                for aid in [1, 2, 3]:
+                    u_s2_t = U_S2_TRT if aid == 2 else U_S2
+                    r_no = simulate_general_numba(
+                        100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p_flow_arg, k_val,
+                        False, aid, SEED, C_TRT, U_TRT, u_s2_t, 0.50, 0.0
+                    )
+                    r_tr = simulate_general_numba(
+                        100_000, N_T_30Y, p["p0"], p["p7"], p["p14"], p["p90"], p_flow_arg, k_val,
+                        True, aid, SEED, C_TRT, U_TRT, u_s2_t, 0.50, 0.0
+                    )
+                    sim_w = float(np.sum(r_no[3])) / float(np.sum(r_no[2]))
+                    s = summarize_pair(r_no[:2], r_tr[:2])
+                    s.update({
+                        "Profile": pname,
+                        "Archetype_ID": aid,
+                        "Calibration": cal_lbl,
+                        "SHC_Shape": shape_lbl,
+                        "weibull_k": k_val,
+                        "scale_beta_d": round(beta_val, 2),
+                        "flow_gt180_pct": round(p_flow_arg * 100.0, 2),
+                        "stock_gt180_pct": round(p_stock_val * 100.0, 2),
+                        "theoretical_cv": cv,
+                        "theoretical_mean_wait_d": round(mean_theory, 1),
+                        "sim_mean_wait_d": round(sim_w, 1),
+                    })
+                    shape_rows.append(s)
     pd.DataFrame(shape_rows).to_csv(RESULTS_DIR / "sensitivity_shc_shape.csv", index=False)
 
     # 2. Archetype 2 Non-Proportionality Sensitivity (N_I = 100,000)

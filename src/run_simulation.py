@@ -473,12 +473,14 @@ def simulate_fifo_cohort_numba(
     archetype: int,
     base_seed: int,
     p_s1s2_override: float = -1.0,
+    extra_referral_frac: float = 0.0,
 ):
     """
-    Cohort-coupled daily FIFO queue for SHC (state S2 entry) with stationary per-capita
+    Cohort-coupled daily FIFO queue for SHC (state S2 entry) with proportional living-population
     daily service capacity (slots/day = shc_daily_rate_per_ind * n_alive using fractional accumulator)
     and per-individual SplitMix64 CRN states for strict pair correlation across arms/profiles.
-    PHC uses the profile's empirical stepwise delay so differences isolate SHC endogenous queuing.
+    When extra_referral_frac > 0, non-disease-worsening referrals compete for FIFO clinic slots
+    without changing individual disease transition probabilities.
     """
     p_s1s2_use = P_S1S2_DAY if p_s1s2_override < 0.0 else p_s1s2_override
 
@@ -500,13 +502,15 @@ def simulate_fifo_cohort_numba(
     costs = np.full(n_i, C_H * v_dw[0], dtype=np.float64)
     qalys = np.full(n_i, U_H * v_dw[0], dtype=np.float64)
 
-    # Ring-buffer FIFO queue for SHC
-    queue = np.empty(n_i * 12, dtype=np.int32)
+    # Ring-buffer FIFO queue for SHC (pid >= 0 cohort patient; pid == -1 external slot request)
+    queue = np.empty(n_i * 16, dtype=np.int32)
     q_head = 0
     q_tail = 0
 
     shc_waits_completed = np.empty(n_i * 8, dtype=np.int32)
     n_shc_completed = 0
+    blk_wait_sum = np.zeros(6, dtype=np.float64)
+    blk_wait_cnt = np.zeros(6, dtype=np.int64)
 
     # Per-individual SplitMix64 streams (strictly CRN-aligned across arms/profiles)
     rngs = np.empty(n_i, dtype=np.uint64)
@@ -515,6 +519,10 @@ def simulate_fifo_cohort_numba(
         s, _ = _next_u64(s)
         s, _ = _next_u64(s)
         rngs[i] = s
+
+    rng_q = np.uint64(base_seed) * np.uint64(1315423911) + np.uint64(77777)
+    rng_q, _ = _next_u64(rng_q)
+    rng_q, _ = _next_u64(rng_q)
 
     cap_accum = 0.0
     n_alive = n_i
@@ -532,20 +540,30 @@ def simulate_fifo_cohort_numba(
         while served_today < slots and q_head < q_tail:
             pid = queue[q_head]
             q_head += 1
-            if states[pid] == 2 and shc_waiting[pid]:
+            if pid == -1:
+                served_today += 1
+            elif states[pid] == 2 and shc_waiting[pid]:
                 shc_waiting[pid] = False
                 shc_treated[pid] = True
                 w_days = t - shc_enter_day[pid]
                 if n_shc_completed < shc_waits_completed.shape[0]:
                     shc_waits_completed[n_shc_completed] = w_days
                     n_shc_completed += 1
+                blk = t // (5 * 365)
+                if blk > 5:
+                    blk = 5
+                blk_wait_sum[blk] += float(w_days)
+                blk_wait_cnt[blk] += 1
                 served_today += 1
 
         # 2. Daily transitions across all alive individuals
+        n_s1 = 0
         for i in range(n_i):
             st = states[i]
             if st == 3:
                 continue
+            if st == 1:
+                n_s1 += 1
 
             rng_i = rngs[i]
             rng_i, u_trans = _rand01(rng_i)
@@ -647,11 +665,30 @@ def simulate_fifo_cohort_numba(
             costs[i] += sc * v_dw[t + 1]
             qalys[i] += su * v_dw[t + 1]
 
+        # 3. Enqueue non-disease-worsening external specialist referrals if enabled
+        if extra_referral_frac > 0.0 and shc_daily_rate_per_ind > 0.0 and not (archetype == 3 and treatment):
+            lam_ext = extra_referral_frac * P_S1S2_DAY * float(n_s1)
+            if lam_ext > 0.0:
+                exp_neg = math.exp(-lam_ext)
+                k_ext = 0
+                prod = 1.0
+                while True:
+                    rng_q, u_q = _rand01(rng_q)
+                    prod *= u_q
+                    if prod <= exp_neg:
+                        break
+                    k_ext += 1
+                for _k in range(k_ext):
+                    total_shc_arrivals += 1
+                    if q_tail < queue.shape[0]:
+                        queue[q_tail] = -1
+                        q_tail += 1
+
     # Include censored backlog waits at horizon end for validation comparability
     backlog_waits = []
     for idx_q in range(q_head, q_tail):
         pid = queue[idx_q]
-        if states[pid] == 2 and shc_waiting[pid]:
+        if pid >= 0 and states[pid] == 2 and shc_waiting[pid]:
             backlog_waits.append(n_t - shc_enter_day[pid])
 
     n_back = len(backlog_waits)
@@ -663,7 +700,11 @@ def simulate_fifo_cohort_numba(
     p_gt180 = np.mean(all_waits > 180) if len(all_waits) > 0 else 0.0
     mean_wait = np.mean(all_waits) if len(all_waits) > 0 else 0.0
     arr_per_10k_day = (10000.0 * total_shc_arrivals / total_alive_days) if total_alive_days > 0 else 0.0
-    return costs, qalys, p_gt180, mean_wait, len(all_waits), arr_per_10k_day
+    blk_mean_waits = np.zeros(6, dtype=np.float64)
+    for b in range(6):
+        if blk_wait_cnt[b] > 0:
+            blk_mean_waits[b] = blk_wait_sum[b] / float(blk_wait_cnt[b])
+    return costs, qalys, p_gt180, mean_wait, len(all_waits), arr_per_10k_day, blk_mean_waits
 
 
 def calibrate_fifo_capacity(p0, p7, p14, p90, target_gt180, n_i=20000, n_t=30 * 365):
@@ -674,9 +715,10 @@ def calibrate_fifo_capacity(p0, p7, p14, p90, target_gt180, n_i=20000, n_t=30 * 
     lo, hi = 0.00010, 0.00050
     for _ in range(18):
         mid = 0.5 * (lo + hi)
-        _, _, p_obs, _, _ = simulate_fifo_cohort_numba(
+        res_cal = simulate_fifo_cohort_numba(
             n_i, n_t, p0, p7, p14, p90, mid, False, 1, 9001
         )
+        p_obs = res_cal[2]
         if p_obs > target_gt180:
             # Too congested -> increase capacity
             lo = mid

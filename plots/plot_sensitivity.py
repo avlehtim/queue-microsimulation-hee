@@ -1,4 +1,4 @@
-"""Generate Figure 4: Structural Sensitivity Analysis (Horizons & FIFO Utilization)."""
+"""Generate Figure 4: Structural Sensitivity Analysis (Horizons & Pure FIFO Utilization)."""
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -50,7 +50,7 @@ ax1.set_ylim(66, 108)
 ax1.grid(True, linestyle="--", alpha=0.3)
 ax1.legend(loc="lower left", ncol=2, frameon=True, framealpha=0.95, fontsize=7.3, columnspacing=0.9)
 
-# --- Panel (b): FIFO vs Distributional under Incremental SHC Demand Growth ---
+# --- Panel (b): Unconfounded Pure Non-Disease-Worsening Referral Expansion ---
 growth_vals = sorted(df_sweep["referral_growth_pct"].unique())
 
 mod = df_sweep[df_sweep["Regime"].str.startswith("Moderate")].sort_values("referral_growth_pct")
@@ -58,8 +58,8 @@ sat = df_sweep[df_sweep["Regime"].str.startswith("Near-Saturated")].sort_values(
 
 ax2.plot(
     mod["referral_growth_pct"], mod["dist_icer"] / 1000.0,
-    color="#0072B2", linestyle="--", marker="s", linewidth=1.8, markersize=5.2,
-    label="Moderate Buffer (rho0 = 0.90): Distributional",
+    color="#0072B2", linestyle="--", marker="s", linewidth=1.8, markersize=5.0,
+    label="Moderate Buffer (rho0 = 0.90): Distributional (Flat)",
 )
 ax2.plot(
     mod["referral_growth_pct"], mod["fifo_icer"] / 1000.0,
@@ -68,43 +68,47 @@ ax2.plot(
 )
 ax2.plot(
     sat["referral_growth_pct"], sat["dist_icer"] / 1000.0,
-    color="#D55E00", linestyle="--", marker="^", linewidth=1.8, markersize=5.5,
-    label="Near-Saturated (rho0 = 0.99): Distributional",
+    color="#D55E00", linestyle="--", marker="^", linewidth=1.8, markersize=5.2,
+    label="Near-Saturated (rho0 = 0.992): Distributional (Flat)",
 )
 ax2.plot(
     sat["referral_growth_pct"], sat["fifo_icer"] / 1000.0,
     color="#D55E00", linestyle="-", marker="D", linewidth=2.2, markersize=5.5,
-    label="Near-Saturated (rho0 = 0.99): Endogenous FIFO",
+    label="Near-Saturated (rho0 = 0.992): Endogenous FIFO",
 )
 
 for _, row in sat.iterrows():
     g = row["referral_growth_pct"]
     y_val = row["fifo_icer"] / 1000.0
     if g in (2, 5, 10, 15):
-        offset_y = 7.0 if g < 15 else -13.0
-        offset_x = 0.0 if g < 15 else -0.5
+        offset_y = 2.0 if g < 15 else 2.2
+        offset_x = 0.0 if g < 15 else -0.6
         ax2.annotate(
             f"rho={row['rho_trt']:.2f}",
             xy=(g, y_val), xytext=(g + offset_x, y_val + offset_y),
-            fontsize=7.3, color="#9A3412", ha="center",
+            fontsize=7.5, color="#9A3412", ha="center",
         )
 
-mod_15 = mod[mod["referral_growth_pct"] == 15].iloc[0]
-ax2.annotate(
-    f"rho={mod_15['rho_trt']:.2f}",
-    xy=(15, mod_15["fifo_icer"] / 1000.0),
-    xytext=(13.7, mod_15["fifo_icer"] / 1000.0 + 7.5),
-    fontsize=7.3, color="#004D7A", ha="center",
-)
+for _, row in mod.iterrows():
+    g = row["referral_growth_pct"]
+    y_val = row["fifo_icer"] / 1000.0
+    if g in (10, 15):
+        offset_y = 2.0
+        offset_x = 0.1 if g == 10 else -0.5
+        ax2.annotate(
+            f"rho={row['rho_trt']:.2f}",
+            xy=(g, y_val), xytext=(g + offset_x, y_val + offset_y),
+            fontsize=7.5, color="#004D7A", ha="center",
+        )
 
 ax2.axhline(100.0, color="#4B5563", linestyle="--", linewidth=1.2, label="EUR 100k/QALY WTP")
 ax2.set_xticks(growth_vals)
 ax2.set_xticklabels([f"+{g}%" for g in growth_vals])
-ax2.set_xlabel("Specialized Care Referral Growth (p_S1S2 Multiplier)")
+ax2.set_xlabel("Added Non-Disease-Worsening SHC Referrals (%)")
 ax2.set_ylabel("ICER (EUR thousands / QALY)")
-ax2.set_title("(b) FIFO Utilization Sensitivity to Referral Growth", fontweight="bold", loc="left", pad=10)
+ax2.set_title("(b) Pure Queue Divergence Under Referral Growth", fontweight="bold", loc="left", pad=10)
 ax2.set_xlim(-0.8, 16.0)
-ax2.set_ylim(80, 212)
+ax2.set_ylim(85, 130)
 ax2.grid(True, linestyle="--", alpha=0.3)
 ax2.legend(loc="upper left", frameon=True, framealpha=0.95, fontsize=7.5)
 
