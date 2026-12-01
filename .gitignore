@@ -1,0 +1,19 @@
+# Byte-compiled / Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Compiled C++ binaries / objects
+*.exe
+*.out
+*.o
+*.obj
+cross_verify_cpp
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
